@@ -44,7 +44,7 @@
   const tokenValue = (entry) => typeof entry === 'string' ? entry : entry?.token;
 
   function validateName(name) {
-    if (!name || owns(words, name) || reserved.has(name) || numberPattern.test(name)) {
+    if (typeof name !== 'string' || !name || /\s/.test(name) || /^[\\(]/.test(name) || owns(words, name) || reserved.has(name) || numberPattern.test(name)) {
       throw new Error('Invalid or reserved word name: ' + (name || '(missing)'));
     }
   }
@@ -68,6 +68,11 @@
         const body = tokens.slice(i + 1, end);
         instruction.definition = { name, body: body.map(tokenValue), code: compile(body, false) };
         i = end;
+      } else if (token === 'constant' || token === 'variable') {
+        if (!allowDefinitions || open.length) throw new Error('Definitions must be at the top level');
+        const name = tokenValue(tokens[++i]);
+        validateName(name);
+        instruction.namedDefinition = { name, kind: token };
       } else if (token === ';') {
         throw new Error('Unexpected ;');
       } else if (token === 'if' || token === 'begin') {
@@ -93,11 +98,11 @@
   }
 
   class ForthInterpreter {
-    constructor({ write = () => {}, maxSteps = 10000, maxDepth = 128 } = {}) {
+    constructor({ write = () => {}, maxSteps = 10000, maxDepth = 128, maxCells = 4096 } = {}) {
       this.stack = [];
       this.dictionary = words;
-      this.userWords = Object.create(null);
-      this.compiled = Object.create(null);
+      this.clearDictionary();
+      this.maxCells = maxCells;
       this.write = write;
       this.maxSteps = maxSteps;
       this.maxDepth = maxDepth;
@@ -109,15 +114,81 @@
     require(count) {
       if (this.stack.length < count) throw new Error('Stack underflow (need ' + count + ')');
     }
+    requireAddress(address) {
+      if (!Number.isInteger(address) || address < 0 || address >= this.memory.length) {
+        throw new Error('Invalid memory address: ' + address);
+      }
+    }
     clearStack() { this.stack.length = 0; }
     clearDictionary() {
       this.userWords = Object.create(null);
       this.compiled = Object.create(null);
+      this.constants = Object.create(null);
+      this.variables = Object.create(null);
+      this.memory = [];
+    }
+    get customNames() {
+      return [...Object.keys(this.userWords), ...Object.keys(this.constants), ...Object.keys(this.variables)];
+    }
+    removeName(name) {
+      delete this.userWords[name];
+      delete this.compiled[name];
+      delete this.constants[name];
+      delete this.variables[name];
     }
     defineWord(name, body, code = compile(body, false)) {
       validateName(name);
+      this.removeName(name);
       this.userWords[name] = body.slice();
       this.compiled[name] = code;
+    }
+    defineConstant(name, value) {
+      validateName(name);
+      if (!Number.isFinite(value)) throw new Error('Invalid constant value');
+      this.removeName(name);
+      this.constants[name] = value;
+    }
+    defineVariable(name) {
+      validateName(name);
+      if (this.memory.length >= this.maxCells) throw new Error('Memory limit reached (' + this.maxCells + ' cells)');
+      this.removeName(name);
+      this.variables[name] = this.memory.length;
+      this.memory.push(0);
+    }
+    // Save the cell array as well as address bindings: this preserves pointers
+    // stored in variables and keeps existing custom-word saves compatible.
+    snapshotState() {
+      return {
+        userWords: Object.fromEntries(Object.entries(this.userWords).map(([name, body]) => [name, body.slice()])),
+        constants: { ...this.constants },
+        variables: { ...this.variables },
+        memory: this.memory.slice()
+      };
+    }
+    restoreState(state) {
+      if (!state || typeof state !== 'object' || Array.isArray(state)) return 1;
+      this.clearDictionary();
+      let skipped = this.restoreWords(state.userWords);
+      const entries = (value) => value && typeof value === 'object' && !Array.isArray(value) ? Object.entries(value) : [];
+      if (state.memory !== undefined) {
+        if (Array.isArray(state.memory) && state.memory.length <= this.maxCells && state.memory.every(Number.isFinite)) {
+          this.memory = state.memory.slice();
+        } else skipped++;
+      }
+      for (const [rawName, value] of entries(state.constants)) {
+        try { this.defineConstant(rawName.toLowerCase(), value); }
+        catch (_) { skipped++; }
+      }
+      for (const [rawName, address] of entries(state.variables)) {
+        try {
+          const name = rawName.toLowerCase();
+          validateName(name);
+          this.requireAddress(address);
+          this.removeName(name);
+          this.variables[name] = address;
+        } catch (_) { skipped++; }
+      }
+      return skipped;
     }
     // The persistence shape remains compatible with the original forthState.
     restoreWords(state) {
@@ -140,7 +211,7 @@
         (entry) => entry.callSite?.sourceId === this.sourceId
       )?.callSite || null;
       return {
-        token: inst.definition ? ': ' + inst.definition.name : inst.token,
+        token: inst.definition ? ': ' + inst.definition.name : inst.namedDefinition ? inst.token + ' ' + inst.namedDefinition.name : inst.token,
         frame: frame.name,
         location: inst.location,
         callSite
@@ -179,6 +250,13 @@
       if (inst.definition) {
         const { name, body, code } = inst.definition;
         this.defineWord(name, body, code);
+      } else if (inst.namedDefinition) {
+        const { name, kind } = inst.namedDefinition;
+        if (kind === 'constant') {
+          this.require(1);
+          this.defineConstant(name, this.stack.at(-1));
+          this.stack.pop();
+        } else this.defineVariable(name);
       } else if (token === 'if' || token === 'until') {
         this.require(1);
         if (this.stack.pop() === 0) frame.ip = inst.jump;
@@ -192,6 +270,10 @@
         this.stack.push(value);
       } else if (owns(this.dictionary, token)) {
         this.dictionary[token].run(this);
+      } else if (owns(this.constants, token)) {
+        this.stack.push(this.constants[token]);
+      } else if (owns(this.variables, token)) {
+        this.stack.push(this.variables[token]);
       } else if (owns(this.compiled, token)) {
         if (this.frames.length >= this.maxDepth) throw new Error('Call-depth limit reached');
         const code = this.compiled[token];

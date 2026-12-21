@@ -169,3 +169,147 @@ test('a word from an earlier source keeps an old source identity and a new call 
   assert.equal(vm.next.callSite.sourceId, vm.sourceId);
   assert.equal(vm.next.callSite.column, 3);
 });
+
+test('rot, depth and .s preserve the documented stack effects', () => {
+  const output = [];
+  const vm = new ForthInterpreter({ write: (value) => output.push(value) });
+  assert.deepEqual(vm.execute('.s depth'), [0]);
+  assert.deepEqual(output, ['<0>']);
+  vm.clearStack();
+  assert.deepEqual(vm.execute('1 2 3 rot depth .s'), [2, 3, 1, 3]);
+  assert.deepEqual(output, ['<0>', '<4> 2 3 1 3']);
+});
+
+test('comparison words use 1 for true and 0 for false', () => {
+  const vm = new ForthInterpreter();
+  assert.deepEqual(vm.execute('1 2 < 2 1 < 2 1 > 1 2 > 3 3 > 0 0= 9 0='), [1, 0, 1, 0, 0, 1, 0]);
+  assert.deepEqual(vm.execute('4 3 > if 99 else 100 then').at(-1), 99);
+});
+
+test('abs, min, max and round work with fractional and negative values', () => {
+  const vm = new ForthInterpreter();
+  assert.deepEqual(vm.execute('-3.5 abs -7 3 min -7 3 max 2.49 round 2.5 round -1.5 round -0.25 round'), [3.5, -7, 3, 2, 3, -1, 0]);
+  vm.clearStack();
+  assert.deepEqual(vm.execute(': clamp 0 max 1000 min ; -20 clamp 1450 clamp 500 clamp'), [0, 1000, 500]);
+});
+
+test('new arithmetic and stack words check underflow before changing operands', () => {
+  const vm = new ForthInterpreter();
+  for (const word of ['rot', '<', '>', 'min', 'max', '0=', 'abs', 'round', '@', '!']) {
+    assert.throws(() => vm.execute(word), /Stack underflow/);
+    assert.deepEqual(vm.stack, []);
+  }
+  assert.throws(() => vm.execute('1 2 rot'), /Stack underflow/);
+  assert.deepEqual(vm.stack, [1, 2]);
+});
+
+test('constant consumes one value and its name pushes that value', () => {
+  const vm = new ForthInterpreter();
+  assert.deepEqual(vm.execute('250 2 * constant Center'), []);
+  assert.deepEqual(vm.execute('CENTER center +'), [1000]);
+  assert.equal(vm.constants.center, 500);
+  vm.clearStack();
+  assert.throws(() => vm.execute('constant empty'), /Stack underflow/);
+  assert.equal(Object.hasOwn(vm.constants, 'empty'), false);
+});
+
+test('variable creates a zeroed cell and @ and ! use its address', () => {
+  const vm = new ForthInterpreter();
+  assert.deepEqual(vm.execute('variable x variable y x @ y @'), [0, 0]);
+  assert.equal(vm.variables.x, 0);
+  assert.equal(vm.variables.y, 1);
+  vm.clearStack();
+  assert.deepEqual(vm.execute('42 x ! 7 y ! x @ y @'), [42, 7]);
+  assert.deepEqual(vm.memory, [42, 7]);
+  assert.notEqual(vm.variables.x, vm.variables.y);
+});
+
+test('variables and constants work inside previously compiled user definitions', () => {
+  const vm = new ForthInterpreter();
+  assert.deepEqual(vm.execute('10 constant increment variable target : bump target @ increment + target ! ; bump bump target @'), [20]);
+  assert.deepEqual(vm.memory, [20]);
+});
+
+test('memory access checks addresses and leaves operands intact on failure', () => {
+  const vm = new ForthInterpreter();
+  vm.execute('variable x 7 x !');
+  for (const address of [-1, 0.5, 1, 10000]) {
+    vm.clearStack();
+    assert.throws(() => vm.execute(address + ' @'), /Invalid memory address/);
+    assert.deepEqual(vm.stack, [address]);
+    vm.clearStack();
+    assert.throws(() => vm.execute('99 ' + address + ' !'), /Invalid memory address/);
+    assert.deepEqual(vm.stack, [99, address]);
+    assert.deepEqual(vm.memory, [7]);
+  }
+});
+
+test('named definitions validate syntax and reserve built-in names', () => {
+  const vm = new ForthInterpreter();
+  for (const source of ['50 constant', 'variable', 'variable dup', '99 constant 2', ': bad variable inner ;', '1 if variable inner then']) {
+    assert.throws(() => vm.execute(source));
+    assert.deepEqual(vm.stack, []);
+    assert.deepEqual(vm.customNames, []);
+  }
+});
+
+test('redefining a custom name replaces its binding but old allocated cells stay valid', () => {
+  const vm = new ForthInterpreter();
+  vm.execute('variable name 7 name ! 20 constant name');
+  assert.deepEqual(vm.customNames, ['name']);
+  assert.deepEqual(vm.execute('name 0 @'), [20, 7]);
+  vm.execute(': name 42 ;');
+  assert.equal(Object.hasOwn(vm.constants, 'name'), false);
+  assert.equal(vm.execute('name').at(-1), 42);
+  vm.execute('variable name');
+  assert.equal(Object.hasOwn(vm.userWords, 'name'), false);
+  assert.equal(vm.variables.name, 1);
+});
+
+test('memory allocation is bounded and clearDictionary resets allocated cells', () => {
+  const vm = new ForthInterpreter({ maxCells: 2 });
+  vm.execute('variable x variable y');
+  assert.throws(() => vm.execute('variable z'), /Memory limit reached/);
+  assert.deepEqual(vm.customNames, ['x', 'y']);
+  vm.clearDictionary();
+  assert.deepEqual(vm.customNames, []);
+  assert.deepEqual(vm.memory, []);
+  assert.throws(() => vm.execute('0 @'), /Invalid memory address/);
+});
+
+test('snapshot and restore preserve variables, addresses, constants and old saves', () => {
+  const vm = new ForthInterpreter();
+  vm.execute('500 constant center variable target variable pointer center target ! target pointer ! : read-target pointer @ @ ;');
+  const saved = JSON.parse(JSON.stringify(vm.snapshotState()));
+  const restored = new ForthInterpreter();
+  assert.equal(restored.restoreState(saved), 0);
+  assert.deepEqual(restored.execute('center target @ read-target'), [500, 500, 500]);
+  assert.deepEqual(restored.memory, [500, 0]);
+  const legacy = new ForthInterpreter();
+  assert.equal(legacy.restoreState({ userWords: { square: ['dup', '*'] }}), 0);
+  assert.deepEqual(legacy.execute('7 square'), [49]);
+});
+
+test('snapshot validation ignores invalid or reserved memory bindings', () => {
+  const vm = new ForthInterpreter();
+  const malformed = { userWords: { square: ['dup', '*'] }, constants: { good: 3, bad: null }, variables: { invalid: 99, valid: 0, dup: 0 }, memory: [17] };
+  assert.equal(vm.restoreState(malformed), 3);
+  assert.deepEqual(vm.execute('good valid @ 2 square'), [3, 17, 4]);
+  assert.equal(vm.restoreState({ memory: [null], variables: { x: 0 } }), 2);
+  assert.deepEqual(vm.memory, []);
+});
+
+test('stepping constant and variable declarations preserves the source location', () => {
+  const vm = new ForthInterpreter();
+  vm.start('500 constant center\nvariable target\ncenter target !\ntarget @');
+  vm.step();
+  assert.equal(vm.next.token, 'constant center');
+  assert.equal(vm.next.location.line, 1);
+  vm.step();
+  assert.equal(vm.next.token, 'variable target');
+  assert.equal(vm.next.location.line, 2);
+  vm.step();
+  assert.equal(vm.next.location.line, 3);
+  while (vm.active) vm.step();
+  assert.deepEqual(vm.stack, [500]);
+});

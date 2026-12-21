@@ -10,7 +10,9 @@
     arithmetic: '\\ Arithmetic is postfix: operands, then operator\n12 8 +\n3 *\ndup .',
     stack: '\\ Watch the top of the stack change\n10 20\nswap\nover\ndup\ndrop',
     conditional: '\\ The flag controls which branch runs\n: choose if 100 else 200 then ;\n\n1 choose\n0 choose',
-    loop: '\\ Count down to zero\n: countdown begin dup . 1 - dup 0 = until drop ;\n\n5 countdown'
+    loop: '\\ Count down to zero\n: countdown begin dup . 1 - dup 0 = until drop ;\n\n5 countdown',
+    memory: '\\ Named values and a writable memory cell\n500 constant center\nvariable target\n\ncenter target !\ntarget @ 20 + target !\ntarget @\n.s',
+    limits: '\\ Keep a value between 0 and 1000\n: clamp 0 max 1000 min ;\n\n-20 clamp .\n1450 clamp .\n500 clamp .'
   };
   const stateKey = 'forthState';
   const draftKey = 'chrisForth.workbench.draft';
@@ -54,8 +56,8 @@
     catch (_) { storageAvailable = false; }
     $('save-state').textContent = storageAvailable ? 'Custom words saved locally' : 'Local storage unavailable';
   }
-  function persistWords() {
-    storageWrite(stateKey, JSON.stringify({ userWords: vm.userWords }));
+  function persistWords(serialized) {
+    storageWrite(stateKey, serialized);
   }
 
   function textElement(tag, className, text) {
@@ -92,6 +94,16 @@
     if (Object.prototype.hasOwnProperty.call(vm.userWords, name)) {
       return { category: 'Custom', effect: ': ' + name + ' ' + vm.userWords[name].join(' ') + ' ;', description: 'User-defined word.' };
     }
+    if (Object.prototype.hasOwnProperty.call(vm.constants, name)) {
+      const value = vm.constants[name];
+      return { category: 'Constants', effect: '( -- ' + value + ' )', label: '= ' + value, description: 'Constant value ' + value + '. Executing this word pushes the value onto the stack.' };
+    }
+    if (Object.prototype.hasOwnProperty.call(vm.variables, name)) {
+      const address = vm.variables[name];
+      const value = vm.memory[address];
+      return { category: 'Variables', effect: '( -- addr )', label: '#' + address + ' = ' + value,
+        description: 'Memory cell #' + address + ' currently holds ' + value + '. Executing the variable pushes its address. Use @ to read and ! to write its value.' };
+    }
     return null;
   }
 
@@ -114,7 +126,7 @@
 
   function renderDictionary() {
     const names = Object.keys(vm.dictionary);
-    const custom = Object.keys(vm.userWords).sort();
+    const custom = vm.customNames.sort();
     const list = $('dictionary');
     $('word-count').textContent = names.length + ' built-in · ' + custom.length + ' custom';
     $('clear-dictionary-button').disabled = !custom.length || programSession;
@@ -140,13 +152,13 @@
         button.dataset.word = name;
         button.setAttribute('aria-pressed', String(name === selected));
         button.title = entry.description;
-        button.append(textElement('code', '', name), textElement('span', 'effect', category === 'Custom' ? 'definition' : entry.effect));
+        button.append(textElement('code', '', name), textElement('span', 'effect', entry.label || (category === 'Custom' ? 'definition' : entry.effect)));
         button.addEventListener('click', () => showHelp(name));
         section.append(button);
       }
       list.append(section);
     }
-    if (!groups.size) list.append(textElement('div', 'empty-state', query ? 'No matching words.' : 'No custom words yet. Define one with : name … ;'));
+    if (!groups.size) list.append(textElement('div', 'empty-state', query ? 'No matching words.' : 'No custom words yet. Define a word, constant or variable.'));
     if (!getWord(selected)) selected = 'dup';
     showHelp(selected);
   }
@@ -165,16 +177,16 @@
     $('example-select').disabled = programSession;
     $('clear-editor').disabled = programSession;
     $('clear-button').disabled = programSession;
-    $('clear-dictionary-button').disabled = programSession || !Object.keys(vm.userWords).length;
+    $('clear-dictionary-button').disabled = programSession || !vm.customNames.length;
     $('insert-word').disabled = programSession || !getWord(selected);
     input.disabled = programSession;
     $('repl-run').disabled = programSession;
     updateStack();
-    const signature = JSON.stringify(vm.userWords);
+    const signature = JSON.stringify(vm.snapshotState());
     if (signature !== dictionarySignature) {
       dictionarySignature = signature;
       renderDictionary();
-      if (!initialLoad) persistWords();
+      if (!initialLoad) persistWords(signature);
     }
     updateExecutionMarker(message);
   }
@@ -226,7 +238,7 @@
       let kind = '';
       if (token[0] === '\\' || token[0] === '(') kind = 'comment';
       else if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(token)) kind = 'number';
-      else if ([':', ';', 'if', 'else', 'then', 'begin', 'until'].includes(lower)) kind = 'control';
+      else if ([':', ';', 'if', 'else', 'then', 'begin', 'until', 'constant', 'variable'].includes(lower)) kind = 'control';
       else if (getWord(lower)) kind = 'word';
       const current = executionMarker && match.index === executionMarker.start;
       const classes = [kind ? 'token-' + kind : '', current ? 'execution-token ' + executionMarker.mode : ''].filter(Boolean).join(' ');
@@ -327,8 +339,8 @@
     stepTrace = false; vm.clearStack(); appendLog('Stack cleared.', 'info'); updateRuntime('Ready');
   });
   $('clear-dictionary-button').addEventListener('click', () => {
-    if (!window.confirm('Remove all custom words saved on this device?')) return;
-    stepTrace = false; vm.clearDictionary(); appendLog('Custom dictionary cleared.', 'info'); updateRuntime('Ready'); syncEditor();
+    if (!window.confirm('Remove all custom words, constants, variables and their saved memory?')) return;
+    stepTrace = false; vm.clearDictionary(); appendLog('Custom dictionary and memory cleared.', 'info'); updateRuntime('Ready'); syncEditor();
   });
   $('word-search').addEventListener('input', renderDictionary);
   document.querySelectorAll('[data-filter]').forEach((button) => {
@@ -374,8 +386,8 @@
   const saved = storageRead(stateKey);
   if (saved) {
     try {
-      const skipped = vm.restoreWords(JSON.parse(saved).userWords);
-      if (skipped) appendLog('Skipped ' + skipped + ' invalid saved words.', 'error');
+      const skipped = vm.restoreState(JSON.parse(saved));
+      if (skipped) appendLog('Skipped ' + skipped + ' invalid saved definitions or memory.', 'error');
     } catch (_) { appendLog('Saved dictionary could not be read.', 'error'); }
   }
   editor.value = storageRead(draftKey) ?? examples.square;
