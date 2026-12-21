@@ -1,0 +1,326 @@
+// Workbench UI: the engine has no dependency on any of these DOM elements.
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const editor = $('editor');
+  const input = $('input');
+  const output = $('output');
+  const examples = {
+    square: '\\ Define a reusable word\n: square dup * ;\n\n\\ Calculate 7 squared\n7 square\n\ndup .',
+    arithmetic: '\\ Arithmetic is postfix: operands, then operator\n12 8 +\n3 *\ndup .',
+    stack: '\\ Watch the top of the stack change\n10 20\nswap\nover\ndup\ndrop',
+    conditional: '\\ The flag controls which branch runs\n: choose if 100 else 200 then ;\n\n1 choose\n0 choose',
+    loop: '\\ Count down to zero\n: countdown begin dup . 1 - dup 0 = until drop ;\n\n5 countdown'
+  };
+  const stateKey = 'forthState';
+  const draftKey = 'chrisForth.workbench.draft';
+  const history = [];
+  let historyIndex = 0;
+  let historyDraft = '';
+  let filter = 'all';
+  let selected = 'dup';
+  let dictionarySignature = '';
+  let storageAvailable = true;
+  let initialLoad = true;
+  let programSession = false;
+  let outputLimitNoted = false;
+
+  function appendLog(message, kind = 'info') {
+    const line = document.createElement('div');
+    line.className = 'log-line log-' + kind;
+    line.textContent = message;
+    output.append(line);
+    // A bounded console keeps a long-running program from filling the DOM.
+    while (output.childElementCount > 400) {
+      output.firstElementChild.remove();
+      outputLimitNoted = true;
+    }
+    output.scrollTop = output.scrollHeight;
+  }
+
+  const vm = new ForthInterpreter({ write: (message) => appendLog(message, 'result') });
+  // Expose the tiny VM for educational inspection in browser DevTools.
+  window.forth = vm;
+
+  function storageRead(key) {
+    try { return localStorage.getItem(key); }
+    catch (_) { storageAvailable = false; return null; }
+  }
+  function storageWrite(key, value) {
+    try { localStorage.setItem(key, value); }
+    catch (_) { storageAvailable = false; }
+    $('save-state').textContent = storageAvailable ? 'Custom words saved locally' : 'Local storage unavailable';
+  }
+  function persistWords() {
+    storageWrite(stateKey, JSON.stringify({ userWords: vm.userWords }));
+  }
+
+  function textElement(tag, className, text) {
+    const el = document.createElement(tag);
+    el.className = className;
+    el.textContent = text;
+    return el;
+  }
+  function updateStack() {
+    $('stack-depth').textContent = vm.stack.length;
+    $('top-value').textContent = vm.stack.length ? String(vm.stack.at(-1)) : '—';
+    const list = $('stack');
+    list.replaceChildren();
+    if (!vm.stack.length) {
+      const empty = textElement('div', 'stack-empty', '');
+      empty.append(textElement('strong', '', 'Stack is empty'), document.createTextNode('Run a program or enter a number.'));
+      list.append(empty);
+      return;
+    }
+    // Index 0 is the bottom. For a very deep stack show the top 100 entries.
+    for (let index = vm.stack.length - 1; index >= Math.max(0, vm.stack.length - 100); index--) {
+      const top = index === vm.stack.length - 1;
+      const row = textElement('div', 'stack-row' + (top ? ' top' : ''), '');
+      const address = textElement('span', 'stack-address', '#' + index);
+      if (top) address.append(textElement('span', 'stack-top-tag', 'TOP'));
+      row.append(address, textElement('span', 'stack-value', String(vm.stack[index])));
+      list.append(row);
+    }
+    if (vm.stack.length > 100) list.append(textElement('div', 'empty-state', (vm.stack.length - 100) + ' older values below'));
+  }
+
+  function getWord(name) {
+    if (Object.prototype.hasOwnProperty.call(vm.dictionary, name)) return vm.dictionary[name];
+    if (Object.prototype.hasOwnProperty.call(vm.userWords, name)) {
+      return { category: 'Custom', effect: ': ' + name + ' ' + vm.userWords[name].join(' ') + ' ;', description: 'User-defined word.' };
+    }
+    return null;
+  }
+
+  function showHelp(name) {
+    selected = name;
+    const entry = getWord(name);
+    const help = $('help');
+    help.replaceChildren();
+    if (!entry) {
+      help.append(textElement('p', 'help-desc', 'Select a word in the dictionary to inspect its definition.'));
+      $('insert-word').disabled = true;
+      return;
+    }
+    const heading = textElement('div', 'help-word', '');
+    heading.append(textElement('code', 'help-name', name), textElement('span', 'help-category', entry.category));
+    help.append(heading, textElement('code', 'help-effect', entry.effect), textElement('p', 'help-desc', entry.description));
+    $('insert-word').disabled = programSession;
+    document.querySelectorAll('.word-button').forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.word === name)));
+  }
+
+  function renderDictionary() {
+    const names = Object.keys(vm.dictionary);
+    const custom = Object.keys(vm.userWords).sort();
+    const list = $('dictionary');
+    $('word-count').textContent = names.length + ' built-in · ' + custom.length + ' custom';
+    $('clear-dictionary-button').disabled = !custom.length || programSession;
+    const query = $('word-search').value.trim().toLowerCase();
+    const groups = new Map();
+    const add = (name, type) => {
+      const entry = getWord(name);
+      if (filter !== 'all' && filter !== type) return;
+      if (query && !(name + ' ' + entry.description + ' ' + entry.category).toLowerCase().includes(query)) return;
+      if (!groups.has(entry.category)) groups.set(entry.category, []);
+      groups.get(entry.category).push(name);
+    };
+    names.forEach((name) => add(name, 'builtin'));
+    custom.forEach((name) => add(name, 'user'));
+    list.replaceChildren();
+    for (const [category, group] of groups) {
+      const section = textElement('div', 'word-group', '');
+      section.append(textElement('h3', 'group-label', category));
+      for (const name of group) {
+        const entry = getWord(name);
+        const button = textElement('button', 'word-button', '');
+        button.type = 'button';
+        button.dataset.word = name;
+        button.setAttribute('aria-pressed', String(name === selected));
+        button.title = entry.description;
+        button.append(textElement('code', '', name), textElement('span', 'effect', category === 'Custom' ? 'definition' : entry.effect));
+        button.addEventListener('click', () => showHelp(name));
+        section.append(button);
+      }
+      list.append(section);
+    }
+    if (!groups.size) list.append(textElement('div', 'empty-state', query ? 'No matching words.' : 'No custom words yet. Define one with : name … ;'));
+    if (!getWord(selected)) selected = 'dup';
+    showHelp(selected);
+  }
+
+  function updateRuntime(message = 'Ready', style = '') {
+    const state = $('run-state');
+    state.className = 'state-label' + (style ? ' ' + style : '');
+    state.replaceChildren(textElement('span', 'status-dot', ''), document.createTextNode(message));
+    $('steps').textContent = String(vm.steps);
+    $('last-word').textContent = vm.last?.token || '—';
+    $('frame').textContent = vm.last?.frame || '—';
+    $('stop-button').disabled = !programSession;
+    $('run-button').textContent = programSession ? '▶ Continue' : '▶ Run';
+    editor.readOnly = programSession;
+    $('load-example').disabled = programSession;
+    $('example-select').disabled = programSession;
+    $('clear-editor').disabled = programSession;
+    $('clear-button').disabled = programSession;
+    $('clear-dictionary-button').disabled = programSession || !Object.keys(vm.userWords).length;
+    $('insert-word').disabled = programSession || !getWord(selected);
+    input.disabled = programSession;
+    $('repl-run').disabled = programSession;
+    updateStack();
+    const signature = JSON.stringify(vm.userWords);
+    if (signature !== dictionarySignature) {
+      dictionarySignature = signature;
+      renderDictionary();
+      if (!initialLoad) persistWords();
+    }
+  }
+
+  function syncEditor() {
+    const lines = editor.value.split('\n').length;
+    $('line-numbers').textContent = Array.from({ length: lines }, (_, i) => i + 1).join('\n');
+    const pre = $('code-highlight');
+    const fragment = document.createDocumentFragment();
+    // Color tokens as text nodes rather than injecting source as HTML.
+    const re = /\\[^\n]*|\([^)]*\)|[^\s]+|\s+/g;
+    for (const match of editor.value.matchAll(re)) {
+      const token = match[0];
+      const lower = token.toLowerCase();
+      let kind = '';
+      if (token[0] === '\\' || token[0] === '(') kind = 'comment';
+      else if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(token)) kind = 'number';
+      else if ([':', ';', 'if', 'else', 'then', 'begin', 'until'].includes(lower)) kind = 'control';
+      else if (getWord(lower)) kind = 'word';
+      fragment.append(kind ? textElement('span', 'token-' + kind, token) : document.createTextNode(token));
+    }
+    fragment.append(document.createTextNode('\n'));
+    pre.replaceChildren(fragment);
+    scrollEditor();
+    updatePosition();
+  }
+  function scrollEditor() {
+    $('code-highlight').scrollTop = editor.scrollTop;
+    $('code-highlight').scrollLeft = editor.scrollLeft;
+    $('line-numbers').scrollTop = editor.scrollTop;
+  }
+  function updatePosition() {
+    const before = editor.value.slice(0, editor.selectionStart);
+    const lines = before.split('\n');
+    $('editor-position').textContent = 'Ln ' + lines.length + ', Col ' + (lines.at(-1).length + 1);
+  }
+  function changedEditor() {
+    syncEditor();
+    storageWrite(draftKey, editor.value);
+  }
+
+  function done() {
+    programSession = false;
+    appendLog('ok', 'info');
+    if (outputLimitNoted) {
+      appendLog('Earlier output was truncated.', 'info');
+      outputLimitNoted = false;
+    }
+    updateRuntime('Complete');
+    syncEditor();
+  }
+  function fail(error) {
+    vm.stop();
+    programSession = false;
+    appendLog('Error: ' + error.message, 'error');
+    updateRuntime('Error', 'error');
+    syncEditor();
+  }
+  function beginProgram() {
+    appendLog('> Run program', 'command');
+    vm.start(editor.value);
+    programSession = vm.active;
+  }
+  function runProgram(singleStep = false) {
+    try {
+      if (!programSession) beginProgram();
+      if (singleStep && vm.active) vm.step();
+      else while (vm.active) vm.step();
+      if (vm.active) updateRuntime('Paused', 'paused');
+      else done();
+    } catch (error) { fail(error); }
+  }
+
+  editor.addEventListener('input', changedEditor);
+  editor.addEventListener('scroll', scrollEditor);
+  ['click', 'keyup', 'select', 'focus'].forEach((event) => editor.addEventListener(event, updatePosition));
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault(); runProgram();
+    }
+  });
+  $('run-button').addEventListener('click', () => runProgram());
+  $('step-button').addEventListener('click', () => runProgram(true));
+  $('stop-button').addEventListener('click', () => {
+    vm.stop(); programSession = false; appendLog('Execution stopped.', 'info'); updateRuntime('Stopped');
+  });
+  $('load-example').addEventListener('click', () => {
+    editor.value = examples[$('example-select').value]; editor.setSelectionRange(0, 0); changedEditor(); editor.focus();
+  });
+  $('clear-editor').addEventListener('click', () => {
+    editor.value = ''; changedEditor(); editor.focus();
+  });
+  $('clear-console').addEventListener('click', () => { output.replaceChildren(); outputLimitNoted = false; });
+  $('clear-button').addEventListener('click', () => {
+    vm.clearStack(); appendLog('Stack cleared.', 'info'); updateRuntime('Ready');
+  });
+  $('clear-dictionary-button').addEventListener('click', () => {
+    if (!window.confirm('Remove all custom words saved on this device?')) return;
+    vm.clearDictionary(); appendLog('Custom dictionary cleared.', 'info'); updateRuntime('Ready'); syncEditor();
+  });
+  $('word-search').addEventListener('input', renderDictionary);
+  document.querySelectorAll('[data-filter]').forEach((button) => {
+    button.addEventListener('click', () => {
+      filter = button.dataset.filter;
+      document.querySelectorAll('[data-filter]').forEach((el) => el.setAttribute('aria-pressed', String(el === button)));
+      renderDictionary();
+    });
+  });
+  $('insert-word').addEventListener('click', () => {
+    const start = editor.selectionStart;
+    const end = editor.selectionEnd;
+    const before = start > 0 && !/\s/.test(editor.value[start - 1]) ? ' ' : '';
+    const after = end < editor.value.length && /\s/.test(editor.value[end]) ? '' : ' ';
+    editor.setRangeText(before + selected + after, start, end, 'end');
+    changedEditor();
+    editor.focus();
+  });
+  $('repl-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const source = input.value.trim();
+    if (!source || programSession) return;
+    if (history.at(-1) !== source) history.push(source);
+    historyIndex = history.length;
+    historyDraft = '';
+    input.value = '';
+    appendLog('> ' + source, 'command');
+    try { vm.execute(source); done(); }
+    catch (error) { fail(error); }
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    if (!history.length) return;
+    event.preventDefault();
+    if (historyIndex === history.length) historyDraft = input.value;
+    historyIndex = Math.max(0, Math.min(history.length, historyIndex + (event.key === 'ArrowUp' ? -1 : 1)));
+    input.value = historyIndex === history.length ? historyDraft : history[historyIndex];
+    input.setSelectionRange(input.value.length, input.value.length);
+  });
+
+  appendLog('Forth ready. Run the example or enter a command.', 'info');
+  const saved = storageRead(stateKey);
+  if (saved) {
+    try {
+      const skipped = vm.restoreWords(JSON.parse(saved).userWords);
+      if (skipped) appendLog('Skipped ' + skipped + ' invalid saved words.', 'error');
+    } catch (_) { appendLog('Saved dictionary could not be read.', 'error'); }
+  }
+  editor.value = storageRead(draftKey) ?? examples.square;
+  if (!storageAvailable) $('save-state').textContent = 'Local storage unavailable';
+  syncEditor();
+  updateRuntime();
+  initialLoad = false;
+})();

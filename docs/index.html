@@ -3,22 +3,118 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>chris-forth</title>
+  <meta name="theme-color" content="#14191e">
+  <meta name="description" content="A browser-based Forth workbench for learning and experimenting with a tiny stack machine.">
+  <title>chris-forth | Workbench</title>
   <link rel="stylesheet" href="styles.css">
+  <script src="js/forth/words.js" defer></script>
+  <script src="js/forth/engine.js" defer></script>
+  <script src="js/app.js" defer></script>
 </head>
 <body>
-  <h1>chris-forth</h1>
-  <p>A simple Forth interpreter written in JavaScript.</p>
-  <div id="toolbar">
-    <button id="clear-button">Clear Stack</button>
-    <button id="clear-dictionary-button">Clear Dictionary</button>
-  </div>
-  <div id="output" tabindex="0">Forth CLI initialized.</div>
-  <input id="input" type="text" placeholder="Enter Forth commands here...">
-  <div id="stack"></div>
-  <div id="dictionary"></div>
-  <div id="help"></div>
-  <script src="js/forth/main.js"></script>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="Chris Forth home">
+      <span class="brand-mark" aria-hidden="true">:›</span>
+      <span>chris<span class="brand-accent">-forth</span><small>Forth workbench</small></span>
+    </a>
+    <div class="top-actions">
+      <span class="runtime-label"><span class="status-dot"></span> Local interpreter</span>
+      <a class="repo-link" href="https://github.com/ccourson/chris-forth" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </header>
 
+  <main class="shell">
+    <div class="page-heading">
+      <div><h1>Workbench</h1><p>Write a program, execute Forth words, and inspect the stack.</p></div>
+      <div class="heading-actions"><span class="keyhint"><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> to run</span></div>
+    </div>
+
+    <div class="workspace">
+      <aside class="panel dictionary-panel" aria-labelledby="dictionary-heading">
+        <div class="panel-head"><div><h2 id="dictionary-heading">Dictionary</h2><p id="word-count">15 built-in words</p></div></div>
+        <div class="dictionary-controls">
+          <label class="search-box"><span aria-hidden="true">⌕</span><input id="word-search" type="search" placeholder="Find a word…" aria-label="Find a word"></label>
+          <div class="filter-tabs" role="group" aria-label="Dictionary filter">
+            <button type="button" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" data-filter="builtin" aria-pressed="false">Built-in</button>
+            <button type="button" data-filter="user" aria-pressed="false">Custom</button>
+          </div>
+        </div>
+        <div id="dictionary" class="dictionary-list"></div>
+        <div class="dictionary-foot"><button id="clear-dictionary-button" class="subtle danger" type="button">Clear custom words</button></div>
+      </aside>
+
+      <section class="work-area" aria-label="Program and console">
+        <section class="panel editor-panel" aria-labelledby="editor-heading">
+          <div class="panel-head">
+            <div class="panel-title"><span class="section-icon" aria-hidden="true">⌘</span><div><h2 id="editor-heading">Program editor</h2><p>Scratchpad</p></div></div>
+            <div class="editor-actions">
+              <button id="stop-button" class="button secondary" type="button" disabled>Stop</button>
+              <button id="step-button" class="button secondary" type="button"><span aria-hidden="true">▷</span> Step</button>
+              <button id="run-button" class="button primary" type="button"><span aria-hidden="true">▶</span> Run</button>
+            </div>
+          </div>
+          <div class="editor-toolbar">
+            <label class="example-label" for="example-select">Examples</label>
+            <select id="example-select" aria-label="Example programs"><option value="square">Define a word</option><option value="arithmetic">Arithmetic</option><option value="stack">Stack operations</option><option value="conditional">Conditional</option><option value="loop">Countdown loop</option></select>
+            <button id="load-example" class="subtle" type="button">Load</button>
+            <span class="toolbar-spacer"></span>
+            <button id="clear-editor" class="subtle" type="button">Clear editor</button>
+          </div>
+          <div class="code-editor">
+            <div id="line-numbers" class="line-numbers" aria-hidden="true">1</div>
+            <div class="code-pane">
+              <pre id="code-highlight" aria-hidden="true"></pre>
+              <textarea id="editor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Forth source code" wrap="off"></textarea>
+            </div>
+          </div>
+          <div class="editor-footer"><span id="editor-position">Ln 1, Col 1</span><span>FORTH <span class="separator">·</span> UTF-8</span></div>
+        </section>
+
+        <section class="panel console-panel" aria-labelledby="console-heading">
+          <div class="panel-head">
+            <div class="panel-title"><span class="section-icon terminal-icon" aria-hidden="true">›_</span><div><h2 id="console-heading">Console</h2><p>Interactive REPL</p></div></div>
+            <button id="clear-console" class="subtle" type="button">Clear output</button>
+          </div>
+          <div id="output" class="console-output" role="log" aria-live="polite" aria-label="Interpreter output" tabindex="0"></div>
+          <form id="repl-form" class="repl">
+            <span aria-hidden="true" class="prompt">›</span>
+            <input id="input" type="text" aria-label="Forth command" placeholder="Enter a Forth command…" spellcheck="false" autocapitalize="off" autocomplete="off">
+            <button id="repl-run" class="repl-submit" type="submit" title="Execute command" aria-label="Execute command">↵</button>
+          </form>
+          <div class="console-footer">Enter to execute <span>↑ ↓ command history</span></div>
+        </section>
+      </section>
+
+      <aside class="inspector" aria-label="Machine inspector">
+        <section class="panel stack-panel" aria-labelledby="stack-heading">
+          <div class="panel-head"><div><h2 id="stack-heading">Data stack</h2><p>Top of stack first</p></div><button id="clear-button" class="subtle danger" type="button">Clear</button></div>
+          <div class="metrics">
+            <div><span>DEPTH</span><strong id="stack-depth">0</strong></div>
+            <div><span>TOP VALUE</span><strong id="top-value">—</strong></div>
+          </div>
+          <div class="stack-labels"><span>INDEX</span><span>VALUE</span></div>
+          <div id="stack" class="stack-list" aria-live="polite"></div>
+          <div class="stack-bottom">Bottom of stack <span aria-hidden="true">━</span></div>
+        </section>
+
+        <section class="panel runtime-panel" aria-labelledby="runtime-heading">
+          <div class="panel-head"><h2 id="runtime-heading">Execution</h2><span id="run-state" class="state-label"><span class="status-dot"></span> Ready</span></div>
+          <dl class="runtime-data">
+            <div><dt>Steps</dt><dd id="steps">0</dd></div>
+            <div><dt>Last word</dt><dd id="last-word">—</dd></div>
+            <div><dt>Frame</dt><dd id="frame">—</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel help-panel" aria-labelledby="help-heading">
+          <div class="panel-head"><h2 id="help-heading">Word reference</h2></div>
+          <div id="help" class="help-content"></div>
+          <button id="insert-word" class="button secondary insert-button" type="button">Insert into editor</button>
+        </section>
+      </aside>
+    </div>
+    <footer class="statusbar"><span><span class="status-dot"></span> Runs in your browser · No server required</span><span id="save-state">Custom words saved locally</span></footer>
+  </main>
 </body>
 </html>
