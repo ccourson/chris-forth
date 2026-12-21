@@ -89,3 +89,83 @@ test('old persistence shape restores words safely, including prototype-like name
   assert.throws(() => vm.execute('square'), /Unknown word/);
   assert.deepEqual(vm.stack, [9, 123]);
 });
+
+test('step positions distinguish words on a line and skip comments and blank lines', () => {
+  const vm = new ForthInterpreter();
+  vm.start('\\ comment\n\n10  20\n( a\nmultiline comment )\n+');
+  assert.equal(vm.next.token, '10');
+  assert.equal(vm.next.location.line, 3);
+  assert.equal(vm.next.location.column, 1);
+  const first = vm.step();
+  assert.equal(first.location.line, 3);
+  assert.equal(vm.next.token, '20');
+  assert.equal(vm.next.location.column, 5);
+  vm.step();
+  assert.equal(vm.next.location.line, 6);
+  assert.equal(vm.next.token, '+');
+  assert.equal(vm.step().done, true);
+  assert.equal(vm.next, null);
+});
+
+test('step positions enter multiline definitions and return to call-site continuation', () => {
+  const vm = new ForthInterpreter();
+  vm.start(': double\n  dup\n  + ;\n4 double\n.');
+  assert.equal(vm.next.location.line, 1);
+  vm.step();
+  assert.equal(vm.next.location.line, 4);
+  vm.step();
+  assert.equal(vm.next.location.column, 3);
+  vm.step();
+  assert.equal(vm.next.frame, 'double');
+  assert.equal(vm.next.location.line, 2);
+  assert.equal(vm.next.location.sourceId, vm.sourceId);
+  vm.step();
+  assert.equal(vm.next.location.line, 3);
+  vm.step();
+  assert.equal(vm.next.frame, 'program');
+  assert.equal(vm.next.location.line, 5);
+});
+
+test('step positions follow branch and loop jumps rather than skipped lines', () => {
+  const vm = new ForthInterpreter();
+  vm.start('0\nif\n  100\nelse\n  200\nthen');
+  vm.step();
+  vm.step();
+  assert.equal(vm.next.location.line, 5);
+  assert.equal(vm.next.token, '200');
+  vm.execute('2');
+  vm.start('begin\n1 -\ndup 0 =\nuntil\ndrop');
+  while (vm.next.token !== 'until') vm.step();
+  vm.step();
+  assert.equal(vm.next.location.line, 2);
+  while (vm.active) vm.step();
+  assert.deepEqual(vm.stack, []);
+});
+
+test('restored words provide the current call site without inventing source lines', () => {
+  const vm = new ForthInterpreter();
+  vm.restoreWords({ twice: ['dup', '+'] });
+  vm.start('4\ntwice\n.');
+  vm.step();
+  vm.step();
+  assert.equal(vm.next.frame, 'twice');
+  assert.equal(vm.next.location, null);
+  assert.equal(vm.next.callSite.line, 2);
+  assert.equal(vm.next.callSite.sourceId, vm.sourceId);
+  vm.step();
+  vm.step();
+  assert.equal(vm.next.location.line, 3);
+});
+
+test('a word from an earlier source keeps an old source identity and a new call site', () => {
+  const vm = new ForthInterpreter();
+  vm.execute(': old\n  dup ;');
+  const originalSource = vm.sourceId;
+  vm.start('5 old');
+  vm.step();
+  vm.step();
+  assert.equal(vm.next.location.sourceId, originalSource);
+  assert.notEqual(vm.next.location.sourceId, vm.sourceId);
+  assert.equal(vm.next.callSite.sourceId, vm.sourceId);
+  assert.equal(vm.next.callSite.column, 3);
+});

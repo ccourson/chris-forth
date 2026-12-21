@@ -20,8 +20,11 @@ dependencies. GitHub Pages can continue serving the `docs/` directory.
 - Write a multi-line program in the syntax-colored editor. Choose an example and
   select **Load** to replace the scratchpad.
 - **Run** executes the whole program. Ctrl+Enter (or Command+Enter on a Mac) also runs.
-- **Step** executes one instruction at a time. The stack, last word, and active
-  frame show the latest instruction. **Continue** completes the paused program
+- **Step** executes one instruction at a time. The editor highlights the next
+  instruction and its line, following jumps and calls into definitions. For a
+  saved word defined outside the current program, the marker stays at its call
+  site. The stack, last word, and active frame show the latest instruction.
+  **Continue** completes the paused program
   and **Stop** cancels its remaining instructions. Partial effects are retained.
 - Enter a command in the REPL and press Enter. Up/down recall commands during
   the current page session.

@@ -64,11 +64,12 @@
           <div class="code-editor">
             <div id="line-numbers" class="line-numbers" aria-hidden="true">1</div>
             <div class="code-pane">
+              <div id="execution-line" class="execution-line" aria-hidden="true" hidden></div>
               <pre id="code-highlight" aria-hidden="true"></pre>
               <textarea id="editor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Forth source code" wrap="off"></textarea>
             </div>
           </div>
-          <div class="editor-footer"><span id="editor-position">Ln 1, Col 1</span><span>FORTH <span class="separator">·</span> UTF-8</span></div>
+          <div class="editor-footer"><span id="editor-position">Ln 1, Col 1</span><span id="execution-position" role="status" aria-live="polite" hidden></span><span class="editor-language">FORTH <span class="separator">·</span> UTF-8</span></div>
         </section>
 
         <section class="panel console-panel" aria-labelledby="console-heading">

@@ -23,6 +23,8 @@
   let storageAvailable = true;
   let initialLoad = true;
   let programSession = false;
+  let stepTrace = false;
+  let executionMarker = null;
   let outputLimitNoted = false;
 
   function appendLog(message, kind = 'info') {
@@ -41,6 +43,7 @@
   const vm = new ForthInterpreter({ write: (message) => appendLog(message, 'result') });
   // Expose the tiny VM for educational inspection in browser DevTools.
   window.forth = vm;
+  window.addEventListener('resize', scrollEditor);
 
   function storageRead(key) {
     try { return localStorage.getItem(key); }
@@ -173,11 +176,46 @@
       renderDictionary();
       if (!initialLoad) persistWords();
     }
+    updateExecutionMarker(message);
+  }
+
+  // Show the true next instruction when paused, not simply the next text line.
+  // Saved words may have no source in this editor; highlight their call site.
+  function updateExecutionMarker(message) {
+    executionMarker = null;
+    if (stepTrace) {
+      const next = programSession ? vm.next : vm.last;
+      if (next) {
+        const direct = next.location?.sourceId === vm.sourceId;
+        const location = direct ? next.location : next.callSite;
+        const mode = programSession ? 'next' : message === 'Error' ? 'error' : 'last';
+        const prefix = mode === 'next' ? 'Next' : mode === 'error' ? 'Error at' : 'Last step';
+        if (location) {
+          const label = direct
+            ? prefix + ': line ' + location.line + ' · ' + next.token
+            : prefix + ': ' + next.token + ' in ' + next.frame + ' (call line ' + location.line + ')';
+          executionMarker = { ...location, mode, label, direct };
+        }
+      }
+    }
+    const position = $('execution-position');
+    position.hidden = !executionMarker;
+    position.textContent = executionMarker?.label || '';
+    position.className = executionMarker ? 'execution-position ' + executionMarker.mode : '';
+    syncEditor();
+    revealExecutionLine();
   }
 
   function syncEditor() {
     const lines = editor.value.split('\n').length;
-    $('line-numbers').textContent = Array.from({ length: lines }, (_, i) => i + 1).join('\n');
+    const gutter = document.createDocumentFragment();
+    for (let line = 1; line <= lines; line++) {
+      const selected = executionMarker?.line === line;
+      const row = textElement('span', 'line-number' + (selected ? ' execution-' + executionMarker.mode : ''), String(line));
+      if (selected) row.title = executionMarker.label;
+      gutter.append(row);
+    }
+    $('line-numbers').replaceChildren(gutter);
     const pre = $('code-highlight');
     const fragment = document.createDocumentFragment();
     // Color tokens as text nodes rather than injecting source as HTML.
@@ -190,7 +228,9 @@
       else if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(token)) kind = 'number';
       else if ([':', ';', 'if', 'else', 'then', 'begin', 'until'].includes(lower)) kind = 'control';
       else if (getWord(lower)) kind = 'word';
-      fragment.append(kind ? textElement('span', 'token-' + kind, token) : document.createTextNode(token));
+      const current = executionMarker && match.index === executionMarker.start;
+      const classes = [kind ? 'token-' + kind : '', current ? 'execution-token ' + executionMarker.mode : ''].filter(Boolean).join(' ');
+      fragment.append(classes ? textElement('span', classes, token) : document.createTextNode(token));
     }
     fragment.append(document.createTextNode('\n'));
     pre.replaceChildren(fragment);
@@ -201,6 +241,25 @@
     $('code-highlight').scrollTop = editor.scrollTop;
     $('code-highlight').scrollLeft = editor.scrollLeft;
     $('line-numbers').scrollTop = editor.scrollTop;
+    const marker = $('execution-line');
+    marker.hidden = !executionMarker;
+    if (executionMarker) {
+      const style = getComputedStyle(editor);
+      const top = parseFloat(style.paddingTop) + (executionMarker.line - 1) * parseFloat(style.lineHeight);
+      marker.style.top = (top - editor.scrollTop) + 'px';
+      marker.style.height = style.lineHeight;
+      marker.className = 'execution-line ' + executionMarker.mode;
+    }
+  }
+  function revealExecutionLine() {
+    if (!executionMarker) return;
+    const style = getComputedStyle(editor);
+    const height = parseFloat(style.lineHeight);
+    const top = parseFloat(style.paddingTop) + (executionMarker.line - 1) * height;
+    if (top < editor.scrollTop || top + height > editor.scrollTop + editor.clientHeight) {
+      editor.scrollTop = Math.max(0, top - (editor.clientHeight - height) / 2);
+    }
+    scrollEditor();
   }
   function updatePosition() {
     const before = editor.value.slice(0, editor.selectionStart);
@@ -208,7 +267,8 @@
     $('editor-position').textContent = 'Ln ' + lines.length + ', Col ' + (lines.at(-1).length + 1);
   }
   function changedEditor() {
-    syncEditor();
+    stepTrace = false;
+    updateExecutionMarker('Ready');
     storageWrite(draftKey, editor.value);
   }
 
@@ -220,14 +280,12 @@
       outputLimitNoted = false;
     }
     updateRuntime('Complete');
-    syncEditor();
   }
   function fail(error) {
     vm.stop();
     programSession = false;
     appendLog('Error: ' + error.message, 'error');
     updateRuntime('Error', 'error');
-    syncEditor();
   }
   function beginProgram() {
     appendLog('> Run program', 'command');
@@ -236,6 +294,7 @@
   }
   function runProgram(singleStep = false) {
     try {
+      stepTrace = singleStep;
       if (!programSession) beginProgram();
       if (singleStep && vm.active) vm.step();
       else while (vm.active) vm.step();
@@ -255,7 +314,7 @@
   $('run-button').addEventListener('click', () => runProgram());
   $('step-button').addEventListener('click', () => runProgram(true));
   $('stop-button').addEventListener('click', () => {
-    vm.stop(); programSession = false; appendLog('Execution stopped.', 'info'); updateRuntime('Stopped');
+    vm.stop(); programSession = false; stepTrace = false; appendLog('Execution stopped.', 'info'); updateRuntime('Stopped');
   });
   $('load-example').addEventListener('click', () => {
     editor.value = examples[$('example-select').value]; editor.setSelectionRange(0, 0); changedEditor(); editor.focus();
@@ -265,11 +324,11 @@
   });
   $('clear-console').addEventListener('click', () => { output.replaceChildren(); outputLimitNoted = false; });
   $('clear-button').addEventListener('click', () => {
-    vm.clearStack(); appendLog('Stack cleared.', 'info'); updateRuntime('Ready');
+    stepTrace = false; vm.clearStack(); appendLog('Stack cleared.', 'info'); updateRuntime('Ready');
   });
   $('clear-dictionary-button').addEventListener('click', () => {
     if (!window.confirm('Remove all custom words saved on this device?')) return;
-    vm.clearDictionary(); appendLog('Custom dictionary cleared.', 'info'); updateRuntime('Ready'); syncEditor();
+    stepTrace = false; vm.clearDictionary(); appendLog('Custom dictionary cleared.', 'info'); updateRuntime('Ready'); syncEditor();
   });
   $('word-search').addEventListener('input', renderDictionary);
   document.querySelectorAll('[data-filter]').forEach((button) => {
@@ -296,6 +355,7 @@
     historyIndex = history.length;
     historyDraft = '';
     input.value = '';
+    stepTrace = false;
     appendLog('> ' + source, 'command');
     try { vm.execute(source); done(); }
     catch (error) { fail(error); }
