@@ -313,3 +313,216 @@ test('stepping constant and variable declarations preserves the source location'
   while (vm.active) vm.step();
   assert.deepEqual(vm.stack, [500]);
 });
+
+test('async execution preserves synchronous arithmetic and returns a stack copy', async () => {
+  const vm = new ForthInterpreter();
+  assert.deepEqual(await vm.executeAsync('4 5 +'), [9]);
+  const result = await vm.executeAsync('2 *');
+  assert.deepEqual(result, [18]);
+  result.push(100);
+  assert.deepEqual(vm.stack, [18]);
+  assert.deepEqual(await vm.executeAsync(''), [18]);
+});
+
+test('stepping ms waits on its own source location and pauses at the next word', async () => {
+  const vm = new ForthInterpreter();
+  vm.start('10\n5 ms\n20');
+  await vm.stepAsync();
+  await vm.stepAsync();
+  const pending = vm.stepAsync();
+  assert.equal(vm.active, true);
+  assert.equal(vm.waiting.token, 'ms');
+  assert.equal(vm.waiting.location.line, 2);
+  assert.equal(vm.waiting.location.column, 3);
+  assert.equal(vm.next, null);
+  assert.deepEqual(vm.stack, [10]);
+  const result = await pending;
+  assert.equal(result.token, 'ms');
+  assert.equal(result.done, false);
+  assert.equal(vm.waiting, null);
+  assert.equal(vm.next.token, '20');
+  assert.equal(vm.next.location.line, 3);
+  assert.equal((await vm.stepAsync()).done, true);
+  assert.deepEqual(vm.stack, [10, 20]);
+});
+
+test('a final ms instruction keeps the program active until its timer settles', async () => {
+  const vm = new ForthInterpreter();
+  vm.start('0 ms');
+  await vm.stepAsync();
+  const pending = vm.stepAsync();
+  assert.equal(vm.active, true);
+  assert.equal(vm.waiting.token, 'ms');
+  assert.equal((await pending).done, true);
+  assert.equal(vm.active, false);
+  assert.equal(vm.next, null);
+});
+
+test('zero ms yields to the event loop, even in a short program', async () => {
+  const vm = new ForthInterpreter();
+  let timerRan = false;
+  const timer = setTimeout(() => { timerRan = true; }, 0);
+  try {
+    const result = vm.executeAsync('0 ms 42');
+    assert.equal(timerRan, false);
+    assert.deepEqual(await result, [42]);
+    assert.equal(timerRan, true);
+  } finally { clearTimeout(timer); }
+});
+
+test('runAsync waits in nested words and continues after each delay in order', async () => {
+  const output = [];
+  const waits = [];
+  const vm = new ForthInterpreter({ write: (s) => output.push(s) });
+  const source = ': pause\n  0 ms ;\n: count\n  begin dup . pause 1 - dup 0= until drop ;\n3 count 99';
+  vm.start(source);
+  const result = await vm.runAsync({ onProgress: () => {
+    if (vm.waiting) waits.push([vm.waiting.frame, vm.waiting.location.line, output.slice()]);
+  } });
+  assert.equal(result.stopped, false);
+  assert.deepEqual(output, ['3', '2', '1']);
+  assert.deepEqual(waits, [['pause', 2, ['3']], ['pause', 2, ['3', '2']], ['pause', 2, ['3', '2', '1']]]);
+  assert.deepEqual(vm.stack, [99]);
+});
+
+test('a saved asynchronous word uses its call site for source highlighting', async () => {
+  const vm = new ForthInterpreter();
+  vm.restoreWords({ pause: ['0', 'ms'] });
+  vm.start('7\npause\n8');
+  const waits = [];
+  await vm.runAsync({ onProgress: () => {
+    if (vm.waiting) waits.push(vm.waiting);
+  } });
+  assert.equal(waits.length, 1);
+  assert.equal(waits[0].location, null);
+  assert.equal(waits[0].callSite.line, 2);
+  assert.deepEqual(vm.stack, [7, 8]);
+});
+
+test('Stop cancels a pending step promptly, preserving completed effects', { timeout: 1000 }, async () => {
+  const vm = new ForthInterpreter();
+  vm.start('9 60000 ms 88');
+  await vm.stepAsync();
+  await vm.stepAsync();
+  const pending = vm.stepAsync();
+  vm.stop();
+  assert.deepEqual(await pending, { done: true, stopped: true });
+  assert.deepEqual(vm.stack, [9]);
+  assert.equal(vm.waiting, null);
+  assert.equal(vm.active, false);
+});
+
+test('Stop cancels a running delay and never executes remaining instructions', { timeout: 1000 }, async () => {
+  const output = [];
+  const vm = new ForthInterpreter({ write: (s) => output.push(s) });
+  vm.start('variable x 3 x ! 7 . 60000 ms 99 x ! 88 .');
+  const pending = vm.runAsync();
+  assert.equal(vm.waiting.token, 'ms');
+  vm.stop();
+  assert.deepEqual(await pending, { done: true, stopped: true });
+  assert.deepEqual(vm.memory, [3]);
+  assert.deepEqual(output, ['7']);
+  assert.equal(vm.active, false);
+});
+
+test('old cancellation cannot clear a newly started program or wait', { timeout: 1000 }, async () => {
+  const vm = new ForthInterpreter();
+  vm.start('1 60000 ms 2');
+  const old = vm.runAsync();
+  vm.stop();
+  vm.start('3 60000 ms 4');
+  const current = vm.runAsync();
+  assert.deepEqual(await old, { done: true, stopped: true });
+  assert.equal(vm.waiting.token, 'ms');
+  assert.equal(vm.active, true);
+  assert.deepEqual(vm.stack, [1, 3]);
+  vm.stop();
+  assert.deepEqual(await current, { done: true, stopped: true });
+  assert.deepEqual(await vm.executeAsync('5'), [1, 3, 5]);
+});
+
+test('starting a new execution cancels the old executeAsync promise', { timeout: 1000 }, async () => {
+  const vm = new ForthInterpreter();
+  const old = vm.executeAsync('1 60000 ms 2');
+  const next = vm.executeAsync('3');
+  await assert.rejects(old, { name: 'AbortError' });
+  assert.deepEqual(await next, [1, 3]);
+});
+
+test('overlapping stepping and continuing are rejected without changing an active wait', { timeout: 1000 }, async () => {
+  const vm = new ForthInterpreter();
+  vm.start('60000 ms 99');
+  vm.step();
+  const pending = vm.stepAsync();
+  assert.throws(() => vm.step(), /already in progress/);
+  await assert.rejects(vm.stepAsync(), /already in progress/);
+  await assert.rejects(vm.runAsync(), /already in progress/);
+  assert.equal(vm.waiting.token, 'ms');
+  assert.equal(vm.steps, 2);
+  vm.stop();
+  assert.equal((await pending).stopped, true);
+});
+
+test('a computation without ms yields to Stop between bounded batches', { timeout: 1000 }, async () => {
+  const vm = new ForthInterpreter({ maxSteps: 100000 });
+  vm.start('0 begin 1 + 0 until');
+  const timer = setTimeout(() => vm.stop(), 0);
+  try {
+    assert.equal((await vm.runAsync({ quantum: 16 })).stopped, true);
+    assert.equal(vm.active, false);
+    assert.ok(vm.steps >= 16 && vm.steps < vm.maxSteps);
+    assert.ok(vm.stack[0] > 0);
+  } finally { clearTimeout(timer); }
+});
+
+test('invalid durations preserve operands and clear the waiting state', async () => {
+  const vm = new ForthInterpreter();
+  await assert.rejects(vm.executeAsync('ms'), /Stack underflow/);
+  for (const duration of [-1, 0.5, 2147483648]) {
+    vm.clearStack();
+    await assert.rejects(vm.executeAsync(duration + ' ms 9'), /Invalid delay/);
+    assert.deepEqual(vm.stack, [duration]);
+    assert.equal(vm.waiting, null);
+    assert.equal(vm.active, false);
+  }
+});
+
+test('synchronous execute rejects ms without starting a timer or consuming its operand', () => {
+  const vm = new ForthInterpreter();
+  assert.throws(() => vm.execute('60000 ms 42'), /requires asynchronous execution/);
+  assert.deepEqual(vm.stack, [60000]);
+  assert.equal(vm.waiting, null);
+  assert.equal(vm.active, false);
+  assert.deepEqual(vm.execute('drop 7'), [7]);
+});
+
+test('runtime errors after an async word preserve previous effects and allow recovery', async () => {
+  const vm = new ForthInterpreter();
+  await assert.rejects(vm.executeAsync('4 0 ms 7 missing'), /Unknown word/);
+  assert.deepEqual(vm.stack, [4, 7]);
+  assert.equal(vm.active, false);
+  assert.equal(vm.waiting, null);
+  assert.deepEqual(await vm.executeAsync('+'), [11]);
+});
+
+test('step and call-depth limits still apply across async waits', async () => {
+  const vm = new ForthInterpreter({ maxSteps: 8 });
+  await assert.rejects(vm.executeAsync('begin 0 ms 0 until'), /Execution limit/);
+  assert.equal(vm.steps, 8);
+  assert.equal(vm.waiting, null);
+  const recursive = new ForthInterpreter({ maxDepth: 3 });
+  await assert.rejects(recursive.executeAsync(': repeat-me 0 ms repeat-me ; repeat-me'), /Call-depth limit/);
+  assert.equal(recursive.active, false);
+});
+
+test('runAsync continues a paused program without resetting stack or program counter', async () => {
+  const vm = new ForthInterpreter();
+  vm.start('7 0 ms 6 +');
+  vm.step();
+  vm.step();
+  assert.equal(vm.next.token, 'ms');
+  const result = await vm.runAsync();
+  assert.equal(result.steps, 5);
+  assert.equal(result.stopped, false);
+  assert.deepEqual(vm.stack, [13]);
+});

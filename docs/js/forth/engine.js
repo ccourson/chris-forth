@@ -97,6 +97,24 @@
     return code;
   }
 
+  // A cancellable timer also provides a real event-loop yield for long runs.
+  // Unlike a resolved Promise, this lets the browser paint and handle Stop.
+  function delay(milliseconds, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) { reject(signal.reason); return; }
+      const abort = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+        reject(signal.reason);
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', abort);
+        resolve();
+      }, milliseconds);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+  }
+
   class ForthInterpreter {
     constructor({ write = () => {}, maxSteps = 10000, maxDepth = 128, maxCells = 4096 } = {}) {
       this.stack = [];
@@ -110,6 +128,8 @@
       this.steps = 0;
       this.last = null;
       this.sourceId = 0;
+      this.session = null;
+      this.waiting = null;
     }
     require(count) {
       if (this.stack.length < count) throw new Error('Stack underflow (need ' + count + ')');
@@ -219,31 +239,119 @@
     }
     get next() {
       const frame = this.frames.at(-1);
+      // While an async instruction is pending, its frame has already advanced
+      // but cannot be unwound until that instruction settles.
+      if (this.waiting) return null;
       return frame ? this.describeInstruction(frame.code[frame.ip], frame) : null;
     }
-    stop() { this.frames.length = 0; }
+    stop() {
+      const session = this.session;
+      this.session = null;
+      this.waiting = null;
+      this.frames.length = 0;
+      if (session) session.controller.abort();
+    }
     start(source) {
       this.stop();
       this.steps = 0;
       this.last = null;
       const code = compile(scanTokens(source, ++this.sourceId));
+      this.session = { controller: new AbortController(), running: false };
       if (code.length) this.frames.push({ code, ip: 0, name: 'program' });
     }
+    // Async primitives receive the session's signal. They must cooperate with
+    // cancellation and check it before applying any effects after an await.
+    delay(milliseconds, signal) { return delay(milliseconds, signal); }
     step() {
+      this.assertIdle();
+      return this.performStep(false);
+    }
+    async stepAsync() {
+      this.assertIdle();
+      return this.performStep(true);
+    }
+    assertIdle() {
+      if (this.waiting || this.session?.running) throw new Error('Execution already in progress');
+    }
+    finishStep() {
+      while (this.active && this.frames.at(-1).ip >= this.frames.at(-1).code.length) this.frames.pop();
+      return { done: !this.active, ...this.last, steps: this.steps };
+    }
+    performStep(allowAsync) {
       if (!this.active) return { done: true };
+      const session = this.session;
       try {
         if (this.steps >= this.maxSteps) throw new Error('Execution limit reached (' + this.maxSteps + ' steps)');
         const frame = this.frames.at(-1);
         const inst = frame.code[frame.ip++];
         this.steps++;
         this.last = this.describeInstruction(inst, frame);
+        const primitive = owns(this.dictionary, inst.token) ? this.dictionary[inst.token] : null;
+        if (primitive?.async) {
+          if (!allowAsync) throw new Error("Word '" + inst.token + "' requires asynchronous execution (stepAsync or executeAsync)");
+          this.waiting = this.last;
+          const result = primitive.run(this, session.controller.signal);
+          return Promise.resolve(result).then(
+            () => {
+              if (this.session !== session) return { done: true, stopped: true };
+              this.waiting = null;
+              return this.finishStep();
+            },
+            (error) => {
+              if (this.session !== session) return { done: true, stopped: true };
+              this.stop();
+              throw error;
+            }
+          );
+        }
         this.runInstruction(inst, frame);
-        while (this.active && this.frames.at(-1).ip >= this.frames.at(-1).code.length) this.frames.pop();
-        return { done: !this.active, ...this.last, steps: this.steps };
+        return this.finishStep();
       } catch (error) {
         this.stop();
         throw error;
       }
+    }
+    // Continue the current program in bounded batches. The observer sees
+    // both entry to a wait and completion of a batch/async instruction.
+    async runAsync({ onProgress = () => {}, quantum = 128 } = {}) {
+      this.assertIdle();
+      if (!Number.isSafeInteger(quantum) || quantum < 1) throw new Error('Invalid execution quantum');
+      if (!this.active) return { done: true, stopped: false, steps: this.steps };
+      const session = this.session;
+      session.running = true;
+      const signal = session.controller.signal;
+      let batch = 0;
+      const stopped = () => ({ done: true, stopped: true });
+      try {
+        while (this.session === session && this.active) {
+          const result = this.performStep(true);
+          if (this.waiting) {
+            onProgress();
+            await result;
+            if (this.session !== session) return stopped();
+            onProgress();
+            batch = 0;
+          } else if (++batch >= quantum && this.active) {
+            onProgress();
+            await delay(0, signal);
+            batch = 0;
+          }
+        }
+        return this.session === session ? { done: true, stopped: false, steps: this.steps } : stopped();
+      } catch (error) {
+        if (signal.aborted && this.session !== session && error === signal.reason) return stopped();
+        if (this.session === session) this.stop();
+        throw error;
+      } finally {
+        session.running = false;
+      }
+    }
+    async executeAsync(source, options) {
+      this.start(source);
+      const session = this.session;
+      const result = await this.runAsync(options);
+      if (result.stopped || this.session !== session) throw session.controller.signal.reason || new Error('Execution stopped');
+      return this.stack.slice();
     }
     runInstruction(inst, frame) {
       const token = inst.token;

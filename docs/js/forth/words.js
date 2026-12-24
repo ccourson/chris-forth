@@ -72,6 +72,15 @@
       vm.memory[address] = vm.stack.at(-2);
       vm.stack.length -= 2;
     }),
+    ms: { ...primitive('Timing', '( u -- )', 'Wait for u milliseconds without blocking the browser. Stop cancels the wait.', (vm, signal) => {
+      vm.require(1);
+      const duration = vm.stack.at(-1);
+      if (!Number.isInteger(duration) || duration < 0 || duration > 2147483647) {
+        throw new Error('Invalid delay: expected an integer from 0 to 2147483647 ms');
+      }
+      vm.stack.pop();
+      return vm.delay(duration, signal);
+    }), async: true },
     if: primitive('Control', '( flag -- )', 'Run the first branch when the flag is non-zero.'),
     else: primitive('Control', '( -- )', 'Run the alternative branch when the flag is zero.'),
     then: primitive('Control', '( -- )', 'Close the conditional block.'),

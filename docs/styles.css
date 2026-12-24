@@ -134,8 +134,8 @@ kbd { display: inline-block; background: #242d35; color: #cdd7df; border: 1px so
 .state-label { font-size: 11px; font-weight: 650; color: var(--accent); white-space: nowrap; }
 .state-label.error { color: var(--error); }
 .state-label.error .status-dot { background: var(--error); }
-.state-label.paused { color: #f3bd87; }
-.state-label.paused .status-dot { background: #f3bd87; }
+.state-label.paused, .state-label.waiting { color: #f3bd87; }
+.state-label.paused .status-dot, .state-label.waiting .status-dot { background: #f3bd87; }
 .runtime-data { margin: 0; padding: 0 15px 12px; }
 .runtime-data div { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid #2c363f; }
 .runtime-data dt { color: var(--muted); font-size: 12px; }
@@ -185,29 +185,34 @@ kbd { display: inline-block; background: #242d35; color: #cdd7df; border: 1px so
 
 /* Step debugger: the gutter and code share the editor's line height and scroll. */
 .line-number { display: block; position: relative; height: 24px; line-height: 24px; }
-.line-number.execution-next, .line-number.execution-last, .line-number.execution-error {
+.line-number.execution-next, .line-number.execution-last, .line-number.execution-error, .line-number.execution-waiting {
   color: var(--accent); font-weight: 700; background: #203d33;
   box-shadow: -10px 0 #203d33, 10px 0 #203d33;
 }
-.line-number.execution-next::before, .line-number.execution-last::before, .line-number.execution-error::before {
+.line-number.execution-next::before, .line-number.execution-last::before, .line-number.execution-error::before, .line-number.execution-waiting::before {
   content: '▶'; position: absolute; right: 100%; margin-right: 2px;
   font: 9px/24px var(--mono); color: var(--accent);
 }
+.line-number.execution-waiting { color: #f3bd87; background: #3e3429; box-shadow: -10px 0 #3e3429, 10px 0 #3e3429; }
+.line-number.execution-waiting::before { content: 'Ⅱ'; color: #f3bd87; }
 .line-number.execution-last::before { content: '●'; }
 .line-number.execution-error { color: var(--error); background: #3c282e; box-shadow: -10px 0 #3c282e, 10px 0 #3c282e; }
 .line-number.execution-error::before { content: '!'; color: var(--error); }
 .execution-line { position: absolute; left: 0; right: 0; background: #28453780; border-left: 2px solid var(--accent); pointer-events: none; z-index: 0; }
 .execution-line[hidden] { display: none; }
+.execution-line.waiting { background: #59442b70; border-left-color: #f3bd87; }
 .execution-line.last { background: #243a3370; border-left-color: #6b9a84; }
 .execution-line.error { background: #3c282e90; border-left-color: var(--error); }
 #code-highlight { z-index: 1; }
 #editor { z-index: 2; }
 .execution-token { border-radius: 3px; background: #3f715d; color: #f1fff7; box-shadow: 0 0 0 1px #77dcb0; }
+.execution-token.waiting { background: #61492e; box-shadow: 0 0 0 1px #f3bd87; color: #fff0d9; }
 .execution-token.last { background: #304b40; box-shadow: 0 0 0 1px #659b82; }
 .execution-token.error { background: #5b3039; box-shadow: 0 0 0 1px var(--error); color: #ffdce0; }
 .editor-footer { gap: 10px; }
 .execution-position { min-width: 0; flex: 1; text-align: center; color: var(--accent); font-weight: 650; overflow-wrap: anywhere; }
+.execution-position.waiting { color: #f3bd87; }
 .execution-position.error { color: var(--error); }
 #editor-position, .editor-language { white-space: nowrap; }
 @media (max-width: 680px) { .editor-footer:has(.execution-position:not([hidden])) .editor-language { display: none; } .execution-position { text-align: right; } }
-@media (forced-colors: active) { .line-number.execution-next, .line-number.execution-last, .line-number.execution-error { color: HighlightText; background: Highlight; forced-color-adjust: none; } .execution-line { border-left-color: Highlight; } }
+@media (forced-colors: active) { .line-number.execution-next, .line-number.execution-last, .line-number.execution-error, .line-number.execution-waiting { color: HighlightText; background: Highlight; forced-color-adjust: none; } .execution-line { border-left-color: Highlight; } }

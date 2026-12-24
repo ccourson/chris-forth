@@ -12,6 +12,7 @@
     conditional: '\\ The flag controls which branch runs\n: choose if 100 else 200 then ;\n\n1 choose\n0 choose',
     loop: '\\ Count down to zero\n: countdown begin dup . 1 - dup 0 = until drop ;\n\n5 countdown',
     memory: '\\ Named values and a writable memory cell\n500 constant center\nvariable target\n\ncenter target !\ntarget @ 20 + target !\ntarget @\n.s',
+    timing: '\\ Count down with a half-second pause\n: timed-count\n  begin\n    dup .\n    500 ms\n    1 - dup 0=\n  until drop ;\n\n5 timed-count',
     limits: '\\ Keep a value between 0 and 1000\n: clamp 0 max 1000 min ;\n\n-20 clamp .\n1450 clamp .\n500 clamp .'
   };
   const stateKey = 'forthState';
@@ -25,6 +26,9 @@
   let storageAvailable = true;
   let initialLoad = true;
   let programSession = false;
+  let busy = false;
+  // Ignore completions from a canceled program, even if another has started.
+  let operationId = 0;
   let stepTrace = false;
   let executionMarker = null;
   let outputLimitNoted = false;
@@ -171,7 +175,9 @@
     $('last-word').textContent = vm.last?.token || '—';
     $('frame').textContent = vm.last?.frame || '—';
     $('stop-button').disabled = !programSession;
-    $('run-button').textContent = programSession ? '▶ Continue' : '▶ Run';
+    $('run-button').textContent = busy ? (vm.waiting ? 'Waiting…' : 'Running…') : programSession ? '▶ Continue' : '▶ Run';
+    $('run-button').disabled = busy;
+    $('step-button').disabled = busy;
     editor.readOnly = programSession;
     $('load-example').disabled = programSession;
     $('example-select').disabled = programSession;
@@ -196,12 +202,12 @@
   function updateExecutionMarker(message) {
     executionMarker = null;
     if (stepTrace) {
-      const next = programSession ? vm.next : vm.last;
+      const next = vm.waiting || (programSession ? vm.next : vm.last);
       if (next) {
         const direct = next.location?.sourceId === vm.sourceId;
         const location = direct ? next.location : next.callSite;
-        const mode = programSession ? 'next' : message === 'Error' ? 'error' : 'last';
-        const prefix = mode === 'next' ? 'Next' : mode === 'error' ? 'Error at' : 'Last step';
+        const mode = vm.waiting ? 'waiting' : programSession ? 'next' : message === 'Error' ? 'error' : 'last';
+        const prefix = mode === 'waiting' ? 'Waiting at' : mode === 'next' ? 'Next' : mode === 'error' ? 'Error at' : message === 'Stopped' ? 'Stopped at' : 'Last step';
         if (location) {
           const label = direct
             ? prefix + ': line ' + location.line + ' · ' + next.token
@@ -286,6 +292,7 @@
 
   function done() {
     programSession = false;
+    busy = false;
     appendLog('ok', 'info');
     if (outputLimitNoted) {
       appendLog('Earlier output was truncated.', 'info');
@@ -296,23 +303,57 @@
   function fail(error) {
     vm.stop();
     programSession = false;
+    busy = false;
     appendLog('Error: ' + error.message, 'error');
     updateRuntime('Error', 'error');
   }
-  function beginProgram() {
-    appendLog('> Run program', 'command');
-    vm.start(editor.value);
-    programSession = vm.active;
+  function stopped() {
+    vm.stop();
+    operationId++;
+    programSession = false;
+    busy = false;
+    appendLog('Execution stopped.', 'info');
+    updateRuntime('Stopped');
   }
-  function runProgram(singleStep = false) {
+
+  function showProgress() {
+    updateRuntime(vm.waiting ? 'Waiting' : 'Running', vm.waiting ? 'waiting' : 'running');
+  }
+
+  async function runProgram(singleStep = false, replSource = null) {
+    const fromRepl = replSource !== null;
+    if (busy || (fromRepl && programSession)) return;
+    const id = ++operationId;
+    busy = true;
     try {
-      stepTrace = singleStep;
-      if (!programSession) beginProgram();
-      if (singleStep && vm.active) vm.step();
-      else while (vm.active) vm.step();
-      if (vm.active) updateRuntime('Paused', 'paused');
-      else done();
-    } catch (error) { fail(error); }
+      if (!programSession) {
+        stepTrace = !fromRepl;
+        appendLog(fromRepl ? '> ' + replSource : '> Run program', 'command');
+        vm.start(fromRepl ? replSource : editor.value);
+        programSession = true;
+      }
+      if (singleStep) {
+        const result = vm.stepAsync();
+        if (vm.waiting) showProgress();
+        await result;
+        if (id !== operationId) return;
+        busy = false;
+        if (vm.active) updateRuntime('Paused', 'paused');
+        else done();
+      } else {
+        showProgress();
+        const result = await vm.runAsync({
+          onProgress: () => { if (id === operationId) showProgress(); }
+        });
+        if (id !== operationId) return;
+        if (result.stopped) stopped();
+        else done();
+      }
+    } catch (error) {
+      if (id === operationId) fail(error);
+    } finally {
+      if (id === operationId && fromRepl && !programSession) input.focus();
+    }
   }
 
   editor.addEventListener('input', changedEditor);
@@ -325,9 +366,7 @@
   });
   $('run-button').addEventListener('click', () => runProgram());
   $('step-button').addEventListener('click', () => runProgram(true));
-  $('stop-button').addEventListener('click', () => {
-    vm.stop(); programSession = false; stepTrace = false; appendLog('Execution stopped.', 'info'); updateRuntime('Stopped');
-  });
+  $('stop-button').addEventListener('click', stopped);
   $('load-example').addEventListener('click', () => {
     editor.value = examples[$('example-select').value]; editor.setSelectionRange(0, 0); changedEditor(); editor.focus();
   });
@@ -367,10 +406,7 @@
     historyIndex = history.length;
     historyDraft = '';
     input.value = '';
-    stepTrace = false;
-    appendLog('> ' + source, 'command');
-    try { vm.execute(source); done(); }
-    catch (error) { fail(error); }
+    runProgram(false, source);
   });
   input.addEventListener('keydown', (event) => {
     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
